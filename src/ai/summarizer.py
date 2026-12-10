@@ -36,7 +36,7 @@ class Summarizer:
                 "Set the API key for at least one configured provider."
             )
         self._clients = {
-            p["name"]: OpenAI(api_key=p["api_key"], base_url=p["base_url"])
+            p["name"]: OpenAI(api_key=p["api_key"], base_url=p["base_url"], max_retries=0)
             for p in self.providers
         }
 
