@@ -6,8 +6,8 @@ AudioDownloader.  This file does only orchestration:
 
   1. Build all components.
   2. Login + enumerate.
-  3. Drive LectureRunner across the queued lectures.
-  4. Email + bookkeeping.
+  3. Process a small batch for each subscribed course.
+  4. Send one email per course and keep progress for later runs.
   5. Shutdown.
 
 Anything more interesting belongs in one of ``src/*`` modules.
@@ -26,6 +26,9 @@ from src.runtime.scheduler import Scheduler
 from src.ai.summarizer import Summarizer
 from src.ai.transcriber import Transcriber
 from src.api.webvpn import SecondFactorError, WebVPNSession
+
+MAX_LECTURES_PER_COURSE = 1
+LECTURE_BATCH_BUDGET_SECONDS = 2 * 60 * 60
 
 
 def login_with_retry(max_attempts: int = 10) -> WebVPNSession:
@@ -200,9 +203,14 @@ def _drive_lectures(client: ICourseClient, db: Database,
 
 
 def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
-                email_items: list) -> None:
-    """Append any previously-processed-but-unsent lectures, then send."""
-    unsent = db.get_unsent_lectures()
+                email_items: list, *, course_id: str) -> None:
+    """Send a single course, including its saved but unsent notes."""
+    if emailer is None:
+        return
+    unsent = [
+        row for row in db.get_unsent_lectures()
+        if str(row["course_id"]) == str(course_id)
+    ]
     if unsent:
         seen_sub_ids = {item["sub_id"] for item in email_items}
         for row in unsent:
@@ -227,6 +235,52 @@ def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
     except Exception:
         reporter.info("[Email] Failed to send:")
         traceback.print_exc()
+
+
+def _process_course_batches(
+    client: ICourseClient, db: Database, scheduler: Scheduler,
+    transcriber: Transcriber, summarizer: Summarizer, reporter: Reporter,
+    emailer: Emailer | None, all_lectures: list[tuple[str, str, dict]],
+    *, started_at: float,
+) -> None:
+    courses = list(dict.fromkeys(str(cid) for cid in config.COURSE_IDS))
+    if not courses:
+        return
+    # Rotate the starting course so a busy run cannot always defer the same courses.
+    offset = int(time.time() // 86_400) % len(courses)
+    courses = courses[offset:] + courses[:offset]
+    queued: dict[str, list[tuple[str, str, dict]]] = {cid: [] for cid in courses}
+    for entry in all_lectures:
+        cid = str(entry[0])
+        if cid in queued:
+            queued[cid].append(entry)
+
+    def priority(entry):
+        lecture = entry[2]
+        row = db.get_lecture(str(lecture["sub_id"])) or {}
+        return (-(row.get("error_count") or 0), str(lecture.get("date") or ""))
+
+    for cid in courses:
+        ready = queued[cid]
+        email_items: list = []
+        if ready and time.monotonic() - started_at < LECTURE_BATCH_BUDGET_SECONDS:
+            selected = sorted(ready, key=priority, reverse=True)
+            batch = selected[:MAX_LECTURES_PER_COURSE]
+            reporter.info(
+                f"[Batch] Course {cid}: processing {len(batch)}; "
+                f"{len(ready) - len(batch)} deferred."
+            )
+            try:
+                _drive_lectures(
+                    client, db, scheduler, transcriber, summarizer, reporter,
+                    batch, email_items,
+                )
+            except Exception:
+                reporter.info(f"[Batch] Course {cid} could not finish; continuing.")
+                traceback.print_exc()
+        elif ready:
+            reporter.info(f"[Batch] Time budget reached; deferred course {cid}.")
+        _send_email(emailer, db, reporter, email_items, course_id=cid)
 
 
 def _crawl_semester_catalog(client: ICourseClient, db: Database,
@@ -293,6 +347,7 @@ def _crawl_semester_catalog(client: ICourseClient, db: Database,
 
 def run():
     """Single execution of the full pipeline."""
+    started_at = time.monotonic()
     reporter = Reporter()
     reporter.run_header()
 
@@ -315,7 +370,6 @@ def run():
 
     vpn = login_with_retry()
     client = ICourseClient(vpn)
-    email_items: list = []
 
     # Discover new semesters every run; only fetch catalogs not yet stored.
     _crawl_semester_catalog(client, db, reporter)
@@ -330,15 +384,13 @@ def run():
 
     try:
         all_lectures = _enumerate_lectures(client, db, reporter)
-        _drive_lectures(
+        _process_course_batches(
             client, db, scheduler, transcriber, summarizer, reporter,
-            all_lectures, email_items,
+            emailer, all_lectures, started_at=started_at,
         )
-
     finally:
         scheduler.shutdown()
 
-    _send_email(emailer, db, reporter, email_items)
     reporter.run_footer()
 
 
