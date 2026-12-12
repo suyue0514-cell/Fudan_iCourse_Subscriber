@@ -11,6 +11,11 @@ on:
         description: "Optional: exact lecture ID (uses saved transcript)"
         required: false
         type: string
+      email_saved_transcript:
+        description: "Email saved transcript only (no AI)"
+        required: false
+        default: false
+        type: boolean
       use_official_transcript:
         description: "Use official iCourse transcripts instead of ASR"
         required: false
@@ -170,11 +175,61 @@ jobs:
           ZHIPU_BASE_URL: ${{ secrets.ZHIPU_BASE_URL }}
           COURSE_IDS: ${{ inputs.course_ids }}
           TARGET_LECTURE_ID: ${{ inputs.lecture_id }}
+          EMAIL_SAVED_TRANSCRIPT: ${{ inputs.email_saved_transcript && '1' || '' }}
           USE_OFFICIAL_TRANSCRIPT: ${{ inputs.use_official_transcript && '1' || '' }}
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
         run: |
+          if [ "$EMAIL_SAVED_TRANSCRIPT" = "1" ]; then
+            exec python -u - <<'PY_RAW_TRANSCRIPT'
+          import os
+          import re
+          import smtplib
+          import sqlite3
+          import ssl
+          from email.message import EmailMessage
+          from pathlib import Path
+          from src.runtime import config
+
+          course_id = os.environ["COURSE_IDS"].strip()
+          sub_id = os.environ["TARGET_LECTURE_ID"].strip()
+          if not re.fullmatch(r"[0-9]+", course_id) or not re.fullmatch(r"[0-9]+", sub_id):
+              raise SystemExit("Enter one numeric course ID and one numeric lecture ID.")
+          db_path = Path(config.DB_PATH).resolve()
+          if not db_path.is_file():
+              raise SystemExit("Saved database unavailable; no email sent.")
+          with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
+              row = db.execute(
+                  "SELECT transcript, sub_title, date FROM lectures WHERE course_id = ? AND sub_id = ?",
+                  (course_id, sub_id),
+              ).fetchone()
+              if not row or not (row[0] or "").strip():
+                  raise SystemExit("No saved transcript for this lecture; no email sent.")
+              pages = db.execute(
+                  "SELECT page_num, text FROM ppt_pages WHERE sub_id = ? AND ocr_status = 'done'"
+                  " AND text IS NOT NULL AND text != '' ORDER BY created_sec, page_num",
+                  (sub_id,),
+              ).fetchall()
+          sender = config.SMTP_EMAIL.strip()
+          receiver = (config.RECEIVER_EMAIL or sender).strip()
+          if not sender or not config.SMTP_PASSWORD or not re.fullmatch(r"[^@\s,;]+@[^@\s,;]+", receiver):
+              raise SystemExit("One configured recipient and valid SMTP settings are required.")
+          msg = EmailMessage()
+          msg["From"] = sender
+          msg["To"] = receiver
+          msg["Subject"] = f"[FiCS] 课堂转写 {row[2]} ({sub_id})"
+          msg.set_content(f"{row[1]} 的课堂原始转写见附件。\n")
+          msg.add_attachment(row[0], subtype="plain", filename=f"transcript-{sub_id}.txt")
+          if pages:
+              slides = "\n\n".join(f"第 {page} 页\n{text}" for page, text in pages)
+              msg.add_attachment(slides, subtype="plain", filename=f"slides-{sub_id}.txt")
+          with smtplib.SMTP_SSL(config.SMTP_HOST, config.SMTP_PORT, timeout=60, context=ssl.create_default_context()) as server:
+              server.login(sender, config.SMTP_PASSWORD)
+              server.send_message(msg, from_addr=sender, to_addrs=[receiver])
+          print(f"[OK] Transcript email accepted for lecture {sub_id}.")
+          PY_RAW_TRANSCRIPT
+          fi
           if [ -z "$TARGET_LECTURE_ID" ]; then
             exec python -u main.py
           fi
